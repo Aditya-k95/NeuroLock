@@ -309,7 +309,11 @@ export const formatBaselineForScorer = (baselineDoc = {}) => {
 
   const knownDevices = [
     ...(doc.knownDevices || []),
-    ...(doc.deviceProfiles ? doc.deviceProfiles.map((d) => d.deviceId) : [])
+    ...(doc.deviceProfiles
+      ? doc.deviceProfiles
+          .filter((d) => (d.trustScore ?? 0.5) >= 0.5 || (d.count && d.count >= 2))
+          .map((d) => d.deviceId)
+      : [])
   ];
 
   const ipSubnets = [
@@ -324,6 +328,7 @@ export const formatBaselineForScorer = (baselineDoc = {}) => {
 
   return {
     username: doc.username || 'anonymous',
+    organizationId: doc.organizationId ? String(doc.organizationId) : '',
     totalLogins: doc.totalLogins || 0,
     totalEvents: doc.totalEvents || 0,
     knownIps: Array.from(new Set(knownIps)),
@@ -341,15 +346,22 @@ export const formatBaselineForScorer = (baselineDoc = {}) => {
  * Queries MongoDB if connected, otherwise falls back to the in-memory cache.
  *
  * @param {string} username - Target username / email
+ * @param {string|mongoose.Types.ObjectId} [organizationId=null] - Associated tenant organization ID
  * @returns {Promise<Object>} Formatted user baseline
  */
-export const getUserBaseline = async (username) => {
+export const getUserBaseline = async (username, organizationId = null) => {
   const cleanUsername = String(username || 'anonymous').trim().toLowerCase();
+  const orgKey = organizationId ? String(organizationId) : null;
+  const memKey = orgKey ? `${cleanUsername}:::${orgKey}` : cleanUsername;
 
   // 1. If MongoDB is connected, query DB
   if (mongoose.connection.readyState === 1) {
     try {
-      const dbBaseline = await UserBaseline.findOne({ username: cleanUsername }).lean();
+      const query = { username: cleanUsername };
+      if (orgKey && mongoose.isValidObjectId(orgKey)) {
+        query.organizationId = orgKey;
+      }
+      const dbBaseline = await UserBaseline.findOne(query).lean();
       if (dbBaseline) {
         return formatBaselineForScorer(dbBaseline);
       }
@@ -359,13 +371,17 @@ export const getUserBaseline = async (username) => {
   }
 
   // 2. Check in-memory store
-  if (inMemoryBaselines.has(cleanUsername)) {
+  if (inMemoryBaselines.has(memKey)) {
+    return formatBaselineForScorer(inMemoryBaselines.get(memKey));
+  }
+  if (!orgKey && inMemoryBaselines.has(cleanUsername)) {
     return formatBaselineForScorer(inMemoryBaselines.get(cleanUsername));
   }
 
   // 3. Return default cold-start profile
   return formatBaselineForScorer({
     username: cleanUsername,
+    organizationId: orgKey,
     totalLogins: 0,
     totalEvents: 0,
     knownIps: [],
@@ -382,10 +398,15 @@ export const getUserBaseline = async (username) => {
  *
  * @param {string} username - User identifier
  * @param {Object} eventData - Security event telemetry
+ * @param {string|mongoose.Types.ObjectId} [organizationId=null] - Associated tenant organization ID
  * @returns {Promise<Object>} Updated baseline profile
  */
-export const updateUserBaseline = async (username, eventData = {}) => {
+export const updateUserBaseline = async (username, eventData = {}, organizationId = null) => {
   const cleanUsername = String(username || eventData.username || 'anonymous').trim().toLowerCase();
+  const orgId = organizationId || eventData.organizationId || null;
+  const orgKey = orgId ? String(orgId) : null;
+  const memKey = orgKey ? `${cleanUsername}:::${orgKey}` : cleanUsername;
+
   const timestamp = eventData.timestamp ? new Date(eventData.timestamp) : new Date();
   const hour = typeof eventData.hour === 'number' ? eventData.hour : timestamp.getUTCHours();
   const ip = eventData.ipAddress || eventData.sourceIp || '';
@@ -401,13 +422,19 @@ export const updateUserBaseline = async (username, eventData = {}) => {
 
   if (mongoose.connection.readyState === 1) {
     try {
-      baseline = await UserBaseline.findOne({ username: cleanUsername });
+      const query = { username: cleanUsername };
+      if (orgKey && mongoose.isValidObjectId(orgKey)) {
+        query.organizationId = orgKey;
+      }
+      baseline = await UserBaseline.findOne(query);
     } catch (err) {
       console.warn(`[UserBaseline] DB fetch error for '${cleanUsername}':`, err.message);
     }
   }
 
-  if (!baseline && inMemoryBaselines.has(cleanUsername)) {
+  if (!baseline && inMemoryBaselines.has(memKey)) {
+    baseline = inMemoryBaselines.get(memKey);
+  } else if (!baseline && inMemoryBaselines.has(cleanUsername)) {
     baseline = inMemoryBaselines.get(cleanUsername);
   }
 
@@ -415,6 +442,7 @@ export const updateUserBaseline = async (username, eventData = {}) => {
   if (!baseline) {
     baseline = {
       username: cleanUsername,
+      organizationId: orgId,
       totalLogins: 0,
       totalEvents: 0,
       typicalHours: {
@@ -483,19 +511,22 @@ export const updateUserBaseline = async (username, eventData = {}) => {
         const currentTrust = baseline.deviceProfiles[existingDeviceIndex].trustScore || 0.5;
         baseline.deviceProfiles[existingDeviceIndex].trustScore = Math.min(1.0, currentTrust + 0.1);
       } else {
+        // Newly observed device: start with conservative low trust score
+        // Do not automatically mark a newly observed device as trusted merely because it appears in telemetry
+        const isInitial = (baseline.deviceProfiles.length === 0 && (baseline.totalLogins || 0) <= 1);
         baseline.deviceProfiles.push({
           deviceId,
           userAgent,
           count: 1,
           firstSeen: timestamp,
           lastSeen: timestamp,
-          trustScore: 0.5
+          trustScore: isInitial ? 0.6 : 0.3
         });
       }
     }
   }
 
-  // 5. Update data transfer rolling statistics
+  // 5. Update data transfer rolling statistics (only for positive legitimate volumes)
   if (dataTransferMb > 0) {
     const stats = baseline.dataTransferStats || { avgMb: 0, maxMb: 0, sampleCount: 0 };
     const newCount = (stats.sampleCount || 0) + 1;
@@ -509,14 +540,20 @@ export const updateUserBaseline = async (username, eventData = {}) => {
   // 6. Persist to MongoDB if available
   if (mongoose.connection.readyState === 1 && typeof baseline.save === 'function') {
     try {
+      if (orgId && !baseline.organizationId) baseline.organizationId = orgId;
       await baseline.save();
     } catch (err) {
       console.warn(`[UserBaseline] DB save error for '${cleanUsername}':`, err.message);
     }
   } else if (mongoose.connection.readyState === 1) {
     try {
+      const filter = { username: cleanUsername };
+      if (orgKey && mongoose.isValidObjectId(orgKey)) {
+        filter.organizationId = orgKey;
+      }
+      if (orgId && !baseline.organizationId) baseline.organizationId = orgId;
       await UserBaseline.findOneAndUpdate(
-        { username: cleanUsername },
+        filter,
         { $set: baseline },
         { upsert: true, new: true }
       );
@@ -526,9 +563,86 @@ export const updateUserBaseline = async (username, eventData = {}) => {
   }
 
   // Update in-memory fallback
-  inMemoryBaselines.set(cleanUsername, baseline);
+  inMemoryBaselines.set(memKey, baseline);
+  if (!orgKey) {
+    inMemoryBaselines.set(cleanUsername, baseline);
+  }
 
   return formatBaselineForScorer(baseline);
+};
+
+/**
+ * Validates whether an incoming event qualifies as a safe, legitimate learning sample.
+ * Enforces conservative learning rules to prevent baseline poisoning from attacks,
+ * failed attempts, abnormal data volumes, or simulation fixtures.
+ *
+ * @param {Object} event - Evaluated security event
+ * @param {Object} detectionResult - Unified detection result package
+ * @returns {boolean} True if event is verified safe for baseline learning
+ */
+export const isSafeLearningEvent = (event = {}, detectionResult = {}) => {
+  // 1. Explicit simulation or test scenarios must never update real user baselines
+  if (event.scenarioId || event.isSimulated === true || event.isDemo === true) {
+    return false;
+  }
+
+  const { ruleResult = {}, riskResult = {} } = detectionResult;
+
+  // 2. Detection engine classified event as suspicious or non-low risk
+  if (ruleResult.suspicious || riskResult.riskScore >= 30 || riskResult.severity !== 'LOW') {
+    return false;
+  }
+
+  // 3. Any suspicious security rule triggered (brute force, off-hours, unfamiliar IP/device, exfil)
+  if (Array.isArray(ruleResult.triggeredRules) && ruleResult.triggeredRules.length > 0) {
+    return false;
+  }
+
+  // 4. Critical signature confirmed
+  if (ruleResult.hasCriticalSignature || riskResult.criticalSignatureConfirmed) {
+    return false;
+  }
+
+  // 5. Explicit attack event types
+  const attackEventTypes = [
+    'AUTH_BURST_FAILURE',
+    'GEO_IMPOSSIBLE_TRAVEL',
+    'BRUTE_FORCE',
+    'PASSWORD_SPRAY',
+    'DATA_EXFILTRATION',
+    'DEVICE_DEVIATION',
+    'MASS_FILE_ACCESS'
+  ];
+  if (attackEventTypes.includes(event.eventType)) {
+    return false;
+  }
+
+  // 6. For authentication events: must have zero failed attempts and isSuccess !== false
+  const failedAttempts = Math.max(
+    0,
+    Number(event.failedAttempts ?? event.failedLoginCount ?? event.attempts ?? 0)
+  );
+  if (failedAttempts > 0 || event.isSuccess === false) {
+    return false;
+  }
+
+  // 7. For data transfer events: must not exceed warning threshold (100 MB)
+  const outboundBytes = Number(
+    event.outboundBytes || (event.dataTransferMb ? event.dataTransferMb * 1024 * 1024 : 0)
+  );
+  if (outboundBytes >= 100 * 1024 * 1024) {
+    return false;
+  }
+
+  return true;
+};
+
+/**
+ * Clears the in-memory baseline cache.
+ * Useful for test isolation to guarantee test runs do not contaminate one another.
+ */
+export const clearInMemoryBaselines = () => {
+  inMemoryBaselines.clear();
 };
 
 export default {
@@ -542,5 +656,7 @@ export default {
   evaluateBaselineDeviation,
   formatBaselineForScorer,
   getUserBaseline,
-  updateUserBaseline
+  updateUserBaseline,
+  isSafeLearningEvent,
+  clearInMemoryBaselines
 };

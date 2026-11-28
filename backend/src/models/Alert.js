@@ -7,6 +7,21 @@ import mongoose from 'mongoose';
  */
 const alertSchema = new mongoose.Schema(
   {
+    organizationId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'Organization',
+      required: [true, 'Organization ID is required']
+    },
+    createdBy: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'User',
+      default: null
+    },
+    assignedTo: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'User',
+      default: null
+    },
     alertType: {
       type: String,
       required: [true, 'Alert type is required'],
@@ -125,7 +140,12 @@ const alertSchema = new mongoose.Schema(
   }
 );
 
-// Compound and single indexes for query performance
+// Compound and single indexes for query performance and multi-tenant isolation
+alertSchema.index({ organizationId: 1, timestamp: -1 });
+alertSchema.index({ organizationId: 1, status: 1, timestamp: -1 });
+alertSchema.index({ organizationId: 1, severity: 1, timestamp: -1 });
+alertSchema.index({ organizationId: 1, username: 1 });
+alertSchema.index({ organizationId: 1, assignedTo: 1 });
 alertSchema.index({ status: 1, timestamp: -1 });
 alertSchema.index({ severity: 1, timestamp: -1 });
 alertSchema.index({ alertType: 1 });

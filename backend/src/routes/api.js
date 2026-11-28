@@ -3,6 +3,10 @@ import mongoose from 'mongoose';
 import Alert from '../models/Alert.js';
 import User from '../models/User.js';
 import { runDetectionPipeline, normalizeSecurityEvent } from '../detection/detectionPipeline.js';
+import { getUserBaseline, updateUserBaseline, isSafeLearningEvent } from '../detection/userBaseline.js';
+import { isSimulationScenario, buildSimulationEvent } from '../detection/simulatorFixtures.js';
+import { requireAuth } from '../middleware/authMiddleware.js';
+import { requireRole } from '../middleware/roleMiddleware.js';
 
 const router = express.Router();
 
@@ -23,7 +27,7 @@ const inMemoryAlerts = [
     ruleScore: 90,
     explanation: 'Someone located in Frankfurt, Germany attempted to enter password 14 times within 12 seconds. Automated credential-guessing pattern isolated and credentials invalidated.',
     plainEnglishSummary: 'Someone located in Frankfurt, Germany attempted to enter password 14 times within 12 seconds. Automated credential-guessing pattern isolated and credentials invalidated.',
-    recommendedAction: 'Lock account and invalidate active sessions',
+    recommendedAction: 'Recommended: Lock account and invalidate active sessions',
     username: 'sarah.jenkins@fintech.in',
     userEmail: 'sarah.jenkins@fintech.in',
     sourceIp: '185.220.101.5',
@@ -58,7 +62,7 @@ const inMemoryAlerts = [
     ruleScore: 80,
     explanation: 'We detected a successful login from Mumbai, followed 3 minutes later by another login attempt from London, UK. It is physically impossible to travel 4,400 miles in 3 minutes, suggesting someone else may possess credentials.',
     plainEnglishSummary: 'We detected a successful login from Mumbai, followed 3 minutes later by another login attempt from London, UK. It is physically impossible to travel 4,400 miles in 3 minutes, suggesting someone else may possess credentials.',
-    recommendedAction: 'Trigger multi-factor re-authentication',
+    recommendedAction: 'Recommended: Trigger multi-factor re-authentication',
     username: 'rohit.mehta@enterprise.in',
     userEmail: 'rohit.mehta@enterprise.in',
     sourceIp: '185.220.101.5',
@@ -93,7 +97,7 @@ const inMemoryAlerts = [
     ruleScore: 45,
     explanation: 'A login request was made using a headless automated script on an unapproved cloud server rather than a normal web browser.',
     plainEnglishSummary: 'A login request was made using a headless automated script on an unapproved cloud server rather than a normal web browser.',
-    recommendedAction: 'Verify if scheduled CI/CD pipeline bot',
+    recommendedAction: 'Recommended: Verify whether scheduled CI/CD pipeline bot',
     username: 'dev.ops@cloudcorp.in',
     userEmail: 'dev.ops@cloudcorp.in',
     sourceIp: '45.154.255.88',
@@ -129,6 +133,9 @@ const formatAlertResponse = (alert) => {
     ...plain,
     id: alertId,
     _id: plain._id || alertId,
+    organizationId: plain.organizationId ? String(plain.organizationId) : '',
+    createdBy: plain.createdBy ? String(plain.createdBy) : null,
+    assignedTo: plain.assignedTo ? String(plain.assignedTo) : null,
     severity,
     riskLevel: severity,
     status,
@@ -140,6 +147,13 @@ const formatAlertResponse = (alert) => {
     timeAgo: plain.timeAgo || 'Just now',
     rawTelemetry: plain.rawTelemetry || plain.eventData || {}
   };
+};
+
+/**
+ * Resets the in-memory alerts store (for automated testing isolation).
+ */
+export const clearInMemoryAlerts = () => {
+  inMemoryAlerts.length = 0;
 };
 
 /**
@@ -155,19 +169,28 @@ const isDbConnected = () => mongoose.connection.readyState === 1;
 router.get('/health', (req, res) => {
   const dbState = mongoose.connection.readyState;
   const dbStatusMap = {
-    0: 'disconnected (in-memory mode active)',
+    0: 'disconnected',
     1: 'connected',
     2: 'connecting',
     3: 'disconnecting'
   };
 
+  const isConnected = isDbConnected();
+
   res.status(200).json({
     status: 'ok',
     service: 'NeuroLock Backend',
     timestamp: new Date().toISOString(),
-    database: dbStatusMap[dbState] || 'unknown',
-    storageMode: isDbConnected() ? 'MongoDB' : 'In-Memory Fallback',
-    activeAlertsCount: inMemoryAlerts.length
+    database: {
+      status: dbStatusMap[dbState] || 'unknown',
+      readyState: dbState,
+      connected: isConnected
+    },
+    storageMode: isConnected ? 'MongoDB' : 'In-Memory Fallback',
+    persistence: isConnected
+      ? 'Persistent (MongoDB active)'
+      : 'Ephemeral (In-Memory fallback; non-persistent across server restarts)',
+    alertsInStore: inMemoryAlerts.length
   });
 });
 
@@ -176,91 +199,181 @@ router.get('/health', (req, res) => {
  * @desc    Ingests raw security telemetry from attack simulator or external client,
  *          runs it through the detection pipeline, evaluates risk, creates an alert if anomalous,
  *          and emits real-time events via Socket.io.
- * @access  Public
+ * @access  Private (Owner for attack simulations, Owner/Staff for telemetry)
  */
-router.post('/telemetry', async (req, res, next) => {
+router.post('/telemetry', requireAuth, async (req, res, next) => {
   try {
     const rawPayload = req.body.rawPayload ? { ...req.body.rawPayload, ...req.body } : req.body;
 
-    // Normalization & context extraction
-    const eventType = rawPayload.eventType || rawPayload.anomaly || 'LOGIN_TELEMETRY';
-    const targetUser = rawPayload.targetUser || rawPayload.userEmail || rawPayload.username || 'target@corp.in';
-    const ipAddress = rawPayload.ipAddress || rawPayload.sourceIp || '194.26.29.112';
-    const attempts = Number(rawPayload.attempts || rawPayload.failedAttempts || 0);
-    const timeDeltaSeconds = Number(rawPayload.timeDeltaSeconds || rawPayload.timeWindowSeconds || 60);
-    const deviceId = rawPayload.deviceId || rawPayload.userAgent || 'unverified-client';
+    // Derive identity strictly from authenticated JWT context
+    const authenticatedUser = req.user;
+    if (!authenticatedUser || !authenticatedUser.email) {
+      return res.status(401).json({
+        success: false,
+        status: 'error',
+        code: 'UNAUTHORIZED',
+        message: 'Valid authenticated identity required for telemetry ingestion'
+      });
+    }
 
-    // Enrich payload for detection engine depending on attack type
-    const enrichedEvent = {
-      ...rawPayload,
-      eventType,
-      targetUser,
-      username: targetUser,
-      ipAddress,
-      deviceId,
-      attempts,
-      failedAttempts: attempts,
-      timeDeltaSeconds,
-      timeWindowSeconds: timeDeltaSeconds
-    };
+    const authenticatedEmail = String(authenticatedUser.email).trim().toLowerCase();
 
-    if (eventType === 'AUTH_BURST_FAILURE' || rawPayload.scenarioId === 'BRUTE_FORCE') {
-      enrichedEvent.attempts = Math.max(attempts, 12);
-      enrichedEvent.failedAttempts = Math.max(attempts, 12);
-      enrichedEvent.timeWindowSeconds = Math.min(timeDeltaSeconds, 8);
-      enrichedEvent.userBaseline = {
-        knownIps: ['103.21.244.10'],
-        knownDevices: ['dev_fingerprint_macbook_corp_88'],
-        usualHours: { start: 6, end: 22 }
-      };
-    } else if (eventType === 'GEO_IMPOSSIBLE_TRAVEL' || rawPayload.scenarioId === 'IMPOSSIBLE_TRAVEL') {
-      enrichedEvent.requestRate = 420;
-      enrichedEvent.calculatedSpeedKmH = rawPayload.calculatedSpeedKmH || 11025;
-      enrichedEvent.userBaseline = {
-        knownIps: ['103.21.244.1'],
-        knownDevices: ['dev_fingerprint_macbook_corp_88'],
-        usualHours: { start: 6, end: 22 }
-      };
-    } else if (eventType === 'DEVICE_DEVIATION' || rawPayload.scenarioId === 'DEVICE_FINGERPRINT') {
-      enrichedEvent.unusualProcessActivity = true;
-      enrichedEvent.hour = 3;
-      enrichedEvent.timestamp = '2026-09-02T03:42:00.000Z';
-      enrichedEvent.userBaseline = {
-        knownDevices: [rawPayload.expectedBaseline || 'Apple iPhone 15 Pro / iOS 17.4'],
-        knownIps: ['103.21.244.1'],
-        usualHours: { start: 6, end: 22 }
+    // Check whether incoming telemetry is an explicit attack simulation scenario
+    const isSim = isSimulationScenario(rawPayload);
+
+    let enrichedEvent;
+    if (isSim) {
+      // Security Policy: Attack simulations are strictly restricted to Owner accounts
+      if (authenticatedUser.role !== 'owner') {
+        return res.status(403).json({
+          success: false,
+          status: 'error',
+          code: 'FORBIDDEN',
+          message: 'Access denied: Attack vector simulations are restricted to Owner administrators.'
+        });
+      }
+
+      // 1A. Simulation Mode: Use isolated scenario fixture without contaminating stored user baselines
+      enrichedEvent = buildSimulationEvent(rawPayload);
+    } else {
+      // 1B. Production Telemetry: Retrieve real user baseline using authenticated user identity
+      // Client-supplied username/targetUser overrides and userBaseline tampering are strictly ignored
+      const username = authenticatedEmail;
+      const retrievedBaseline = await getUserBaseline(username, authenticatedUser.organizationId);
+
+      const eventType = rawPayload.eventType || rawPayload.anomaly || 'LOGIN_TELEMETRY';
+      const ipAddress = rawPayload.ipAddress || rawPayload.sourceIp || '127.0.0.1';
+      const attempts = Math.max(0, Number(rawPayload.attempts ?? rawPayload.failedAttempts ?? 0));
+      const timeDeltaSeconds = Math.max(1, Number(rawPayload.timeDeltaSeconds ?? rawPayload.timeWindowSeconds ?? 60));
+      const deviceId = rawPayload.deviceId || rawPayload.userAgent || 'client-device';
+
+      enrichedEvent = {
+        ...rawPayload,
+        eventType,
+        targetUser: username,
+        username,
+        organizationId: authenticatedUser.organizationId,
+        ipAddress,
+        deviceId,
+        attempts,
+        failedAttempts: attempts,
+        timeDeltaSeconds,
+        timeWindowSeconds: timeDeltaSeconds,
+        timestamp: rawPayload.timestamp ? new Date(rawPayload.timestamp).toISOString() : new Date().toISOString(),
+        userBaseline: retrievedBaseline
       };
     }
 
-    // Step 1: Run through deterministic detection pipeline
+    // Step 2: Run through deterministic detection pipeline
     const detectionResult = runDetectionPipeline(enrichedEvent);
     const { event, ruleResult, anomalyResult, riskResult } = detectionResult;
 
-    // Step 2: Synthesize zero-jargon plain-English explanation
+    /**
+     * Threat Alert Decision Policy:
+     * A threat alert is created ONLY when:
+     * 1. The heuristic rule engine flags the event as suspicious (ruleScore >= suspiciousScoreThreshold, default 30), OR
+     * 2. The centralized risk engine calculates a composite riskScore >= configured risk threshold (30), OR
+     * 3. The calculated risk severity escalates above LOW ('MEDIUM', 'HIGH', or 'CRITICAL'), OR
+     * 4. An explicit high-impact critical attack signature is confirmed (e.g. critical brute-force burst or mass exfiltration).
+     *
+     * Ordinary events with low scores and non-critical triggered rules (e.g., off-hours login alone with low risk score)
+     * return HTTP 200 nominal telemetry evaluation without creating an active alert.
+     */
+    const isThreat = Boolean(
+      ruleResult.suspicious ||
+      riskResult.riskScore >= 30 ||
+      riskResult.severity !== 'LOW' ||
+      riskResult.criticalSignatureConfirmed
+    );
+
+    // Step 3: Enforce safe baseline-learning rules
+    // Only genuine, safe, non-suspicious telemetry from real sessions contributes to behavioral learning
+    let baselineUpdated = false;
+    if (!isSim && isSafeLearningEvent(enrichedEvent, detectionResult)) {
+      try {
+        await updateUserBaseline(enrichedEvent.username, enrichedEvent, authenticatedUser.organizationId);
+        baselineUpdated = true;
+      } catch (baselineErr) {
+        console.warn(`[Telemetry API] Baseline update error for '${enrichedEvent.username}':`, baselineErr.message);
+      }
+    }
+
+    // If event is ordinary/nominal, return evaluation without generating an unjustified threat alert
+    if (!isThreat) {
+      return res.status(200).json({
+        success: true,
+        threatDetected: false,
+        baselineUpdated,
+        storageMode: isDbConnected() ? 'MongoDB' : 'In-Memory Fallback',
+        persistence: isDbConnected()
+          ? 'Persistent (MongoDB active)'
+          : 'Ephemeral (In-Memory fallback; non-persistent across server restarts)',
+        message: 'Telemetry evaluated: event within normal operational parameters. No threat alert generated.',
+        alert: null,
+        detection: {
+          suspicious: false,
+          threatDetected: false,
+          riskScore: riskResult.riskScore,
+          severity: riskResult.severity,
+          ruleScore: ruleResult.ruleScore,
+          anomalyScore: anomalyResult.anomalyScore,
+          triggeredRules: ruleResult.triggeredRules || [],
+          criticalSignatureConfirmed: Boolean(riskResult.criticalSignatureConfirmed),
+          recommendedAction: riskResult.recommendedAction || 'Continue monitoring. Telemetry indicates expected operational baseline.'
+        }
+      });
+    }
+
+    // Step 4: Synthesize honest, non-exaggerated alert title and explanation for confirmed threat
+    // All alert titles dynamically reflect riskResult.severity
+    let headline = 'Behavioral Anomaly';
     let explanation = '';
-    let alertTitle = '';
+
+    const eventType = enrichedEvent.eventType;
 
     if (eventType === 'AUTH_BURST_FAILURE' || ruleResult.triggeredRules.includes('BRUTE_FORCE_ATTACK')) {
-      alertTitle = 'CRITICAL Risk: Credential Guessing Burst';
-      explanation = `Someone located at IP ${event.ipAddress} attempted ${event.failedAttempts || 12} rapid password guesses in ${event.timeWindowSeconds || 8} seconds against ${event.username}. Because this fits an automated credential-stuffing attack pattern, this account requires immediate protection.`;
+      headline = 'Credential Guessing Burst';
+      explanation = `Detected ${event.failedAttempts || 12} rapid failed authentication attempts within ${event.timeWindowSeconds || 8} seconds originating from IP ${event.ipAddress} against user account ${event.username}. Pattern indicates automated credential-guessing activity.`;
+    } else if (eventType === 'PASSWORD_SPRAY_ATTACK' || ruleResult.triggeredRules.includes('PASSWORD_SPRAY_ATTACK')) {
+      headline = 'Password Spray Attack';
+      explanation = `Detected distributed authentication attempts originating from IP ${event.ipAddress} targeting multiple user accounts concurrently. Pattern indicates horizontal credential spray activity.`;
     } else if (eventType === 'GEO_IMPOSSIBLE_TRAVEL' || (rawPayload.calculatedSpeedKmH && rawPayload.calculatedSpeedKmH > 800)) {
-      alertTitle = 'CRITICAL Risk: Impossible Travel Anomaly';
-      explanation = `Impossible Travel Detected: Consecutive login attempts logged for ${event.username} from geographically distant locations within minutes (~${rawPayload.calculatedSpeedKmH || 11025} km/h), indicating credential compromise.`;
+      headline = 'Impossible Travel Anomaly';
+      const speedStr = rawPayload.calculatedSpeedKmH ? ` (~${rawPayload.calculatedSpeedKmH} km/h)` : '';
+      explanation = `Consecutive authentication events logged for ${event.username} from geographically distant locations within a short timeframe${speedStr}, exceeding feasible physical transit velocity.`;
     } else if (eventType === 'DEVICE_DEVIATION' || ruleResult.triggeredRules.includes('UNRECOGNIZED_DEVICE')) {
-      alertTitle = 'HIGH Risk: Unrecognized Device & Off-Hours';
-      explanation = `Unusual Device Signature: An unverified headless agent attempted to authenticate as ${event.username} at 03:42 AM IST from an unverified server.`;
+      headline = 'Unrecognized Device';
+      explanation = `Authentication attempt for ${event.username} from an unregistered client device signature (${event.deviceId}) not present in the user's established trusted device baseline.`;
+    } else if (ruleResult.triggeredRules.includes('ABNORMAL_DATA_TRANSFER') || eventType === 'DATA_EXFILTRATION') {
+      headline = 'Abnormal Data Transfer Spike';
+      explanation = `Outbound network volume (${(event.outboundBytes / (1024 * 1024)).toFixed(1)} MB) significantly exceeds expected historical baseline parameters for ${event.username}.`;
+    } else if (ruleResult.triggeredRules.includes('SUSPICIOUS_LOGIN_TIME')) {
+      headline = 'Off-Hours Login Activity';
+      explanation = `Authentication event logged outside normal operating hours for ${event.username}.`;
+    } else if (ruleResult.triggeredRules.includes('UNRECOGNIZED_IP')) {
+      headline = 'Unfamiliar IP Access';
+      explanation = `Authentication attempt originating from unfamiliar IP address (${event.ipAddress}) outside established subnets for ${event.username}.`;
+    } else if (ruleResult.triggeredRules.length > 0) {
+      headline = ruleResult.triggeredRules[0].replace(/_/g, ' ');
+      explanation = riskResult.reasons?.length > 0
+        ? riskResult.reasons.join(' ')
+        : 'Anomalous behavioral patterns observed across authentication and network telemetry.';
     } else {
-      alertTitle = `${riskResult.severity} Risk: ${ruleResult.triggeredRules[0] || 'Behavioral Anomaly'}`;
+      headline = 'Behavioral Anomaly';
       explanation = riskResult.reasons?.length > 0
         ? riskResult.reasons.join(' ')
         : 'Anomalous behavioral patterns observed across authentication and network telemetry.';
     }
 
+    const alertTitle = `${riskResult.severity} Risk: ${headline}`;
     const alertType = ruleResult.triggeredRules[0] || eventType;
     const generatedId = `ALT-${Math.floor(1000 + Math.random() * 9000)}`;
 
     const newAlertData = {
       id: generatedId,
+      organizationId: authenticatedUser.organizationId,
+      createdBy: authenticatedUser.id || authenticatedUser._id,
+      assignedTo: null,
       alertType,
       title: alertTitle,
       severity: riskResult.severity,
@@ -298,6 +411,9 @@ router.post('/telemetry', async (req, res, next) => {
     if (isDbConnected()) {
       try {
         const dbAlert = new Alert({
+          organizationId: newAlertData.organizationId,
+          createdBy: newAlertData.createdBy,
+          assignedTo: null,
           alertType: newAlertData.alertType,
           title: newAlertData.title,
           severity: newAlertData.severity,
@@ -325,23 +441,31 @@ router.post('/telemetry', async (req, res, next) => {
     // Always maintain in-memory list for instant reactivity
     inMemoryAlerts.unshift(savedAlert);
 
-    // Step 4: Broadcast real-time event via Socket.io
+    // Step 4: Broadcast real-time event via Socket.io strictly to the organization room
     const io = req.app.get('io');
     if (io) {
-      io.emit('alert:new', savedAlert);
+      io.to(`org_${authenticatedUser.organizationId}`).emit('alert:new', savedAlert);
     }
 
     res.status(201).json({
       success: true,
-      message: 'Telemetry processed and evaluated successfully',
+      threatDetected: true,
+      baselineUpdated: false,
+      storageMode: isDbConnected() ? 'MongoDB' : 'In-Memory Fallback',
+      persistence: isDbConnected()
+        ? 'Persistent (MongoDB active)'
+        : 'Ephemeral (In-Memory fallback; non-persistent across server restarts)',
+      message: 'Telemetry processed and threat alert generated',
       alert: savedAlert,
       detection: {
-        suspicious: ruleResult.suspicious || riskResult.riskScore >= 30,
+        suspicious: true,
+        threatDetected: true,
         riskScore: riskResult.riskScore,
         severity: riskResult.severity,
         ruleScore: ruleResult.ruleScore,
         anomalyScore: anomalyResult.anomalyScore,
         triggeredRules: ruleResult.triggeredRules,
+        criticalSignatureConfirmed: Boolean(riskResult.criticalSignatureConfirmed),
         recommendedAction: riskResult.recommendedAction
       }
     });
@@ -354,9 +478,9 @@ router.post('/telemetry', async (req, res, next) => {
  * @route   GET /api/alerts
  * @desc    Fetch security threat alerts with filtering and pagination
  *          (Uses MongoDB when online, seamlessly falls back to In-Memory store)
- * @access  Public
+ * @access  Private (Owner, Staff)
  */
-router.get('/alerts', async (req, res, next) => {
+router.get('/alerts', requireAuth, requireRole(['owner', 'staff']), async (req, res, next) => {
   try {
     const {
       status,
@@ -374,24 +498,27 @@ router.get('/alerts', async (req, res, next) => {
     const skip = (pageNum - 1) * limitNum;
     const sortOrder = order === 'asc' ? 1 : -1;
 
-    // Database Branch
+    // Database Branch (Persistent)
     if (isDbConnected()) {
-      const filter = {};
-      if (status) filter.status = String(status).toUpperCase();
-      if (severity) filter.severity = String(severity).toUpperCase();
-      if (alertType) filter.alertType = String(alertType).toUpperCase();
-      if (username) filter.username = { $regex: username, $options: 'i' };
+      try {
+        const filter = {};
+        if (req.user.organizationId) {
+          filter.organizationId = req.user.organizationId;
+        }
+        if (status) filter.status = String(status).toUpperCase();
+        if (severity) filter.severity = String(severity).toUpperCase();
+        if (alertType) filter.alertType = String(alertType).toUpperCase();
+        if (username) filter.username = { $regex: username, $options: 'i' };
 
-      const [alerts, total] = await Promise.all([
-        Alert.find(filter)
-          .sort({ [sortBy]: sortOrder })
-          .skip(skip)
-          .limit(limitNum)
-          .lean(),
-        Alert.countDocuments(filter)
-      ]);
+        const [alerts, total] = await Promise.all([
+          Alert.find(filter)
+            .sort({ [sortBy]: sortOrder })
+            .skip(skip)
+            .limit(limitNum)
+            .lean(),
+          Alert.countDocuments(filter)
+        ]);
 
-      if (alerts.length > 0) {
         const formatted = alerts.map(formatAlertResponse);
         return res.status(200).json({
           success: true,
@@ -402,11 +529,16 @@ router.get('/alerts', async (req, res, next) => {
           storage: 'mongodb',
           data: formatted
         });
+      } catch (dbErr) {
+        console.warn('[Alerts API] MongoDB read error, falling back to in-memory store:', dbErr.message);
       }
     }
 
     // In-Memory Branch (Offline / Standalone Fallback)
-    let filtered = [...inMemoryAlerts];
+    let filtered = inMemoryAlerts.filter(a =>
+      (!a.organizationId && !req.user.organizationId) ||
+      String(a.organizationId) === String(req.user.organizationId)
+    );
 
     if (status) {
       const s = String(status).toUpperCase();
@@ -445,9 +577,9 @@ router.get('/alerts', async (req, res, next) => {
 /**
  * @route   GET /api/alerts/history
  * @desc    Fetch historical risk score trends, aggregated daily metrics, and severity distributions
- * @access  Public
+ * @access  Private (Owner, Staff)
  */
-router.get('/alerts/history', async (req, res, next) => {
+router.get('/alerts/history', requireAuth, requireRole(['owner', 'staff']), async (req, res, next) => {
   try {
     const rawDays = parseInt(req.query.days, 10);
     const days = [7, 14, 30].includes(rawDays) ? rawDays : (rawDays > 0 && rawDays <= 90 ? rawDays : 7);
@@ -484,8 +616,15 @@ router.get('/alerts/history', async (req, res, next) => {
     // Check DB aggregates if connected
     if (isDbConnected()) {
       try {
+        const matchStage = { timestamp: { $gte: startDate } };
+        if (req.user.organizationId) {
+          matchStage.organizationId = mongoose.isValidObjectId(req.user.organizationId)
+            ? new mongoose.Types.ObjectId(req.user.organizationId)
+            : req.user.organizationId;
+        }
+
         const dbAggregates = await Alert.aggregate([
-          { $match: { timestamp: { $gte: startDate } } },
+          { $match: matchStage },
           {
             $group: {
               _id: { $dateToString: { format: '%Y-%m-%d', date: '$timestamp' } },
@@ -613,26 +752,40 @@ router.get('/alerts/history', async (req, res, next) => {
 
 /**
  * @route   GET /api/alerts/:id
- * @desc    Fetch a single alert by its ID (MongoDB or In-Memory)
- * @access  Public
+ * @desc    Fetch a single alert by its ID (MongoDB or In-Memory, scoped to organization)
+ * @access  Private (Owner, Staff)
  */
-router.get('/alerts/:id', async (req, res, next) => {
+router.get('/alerts/:id', requireAuth, requireRole(['owner', 'staff']), async (req, res, next) => {
   try {
     const { id } = req.params;
+    const orgId = req.user.organizationId;
 
-    if (isDbConnected() && mongoose.isValidObjectId(id)) {
-      const alert = await Alert.findById(id).lean();
-      if (alert) {
-        return res.status(200).json({ success: true, data: formatAlertResponse(alert) });
+    if (isDbConnected()) {
+      try {
+        const idQuery = mongoose.isValidObjectId(id)
+          ? { _id: id }
+          : { $or: [{ id: id }, { 'eventData.id': id }] };
+        const query = { ...idQuery };
+        if (orgId) query.organizationId = orgId;
+
+        const alert = await Alert.findOne(query).lean();
+        if (alert) {
+          return res.status(200).json({ success: true, data: formatAlertResponse(alert) });
+        }
+      } catch (dbErr) {
+        console.warn('[GetAlertById] MongoDB read error, falling back to in-memory:', dbErr.message);
       }
     }
 
-    const memoryAlert = inMemoryAlerts.find(a => a.id === id || a._id === id || a._id?.toString() === id);
+    const memoryAlert = inMemoryAlerts.find(a =>
+      (a.id === id || a._id === id || a._id?.toString() === id || String(a.id) === String(id) || String(a._id) === String(id)) &&
+      (!orgId || !a.organizationId || String(a.organizationId) === String(orgId))
+    );
     if (memoryAlert) {
       return res.status(200).json({ success: true, data: formatAlertResponse(memoryAlert) });
     }
 
-    res.status(404).json({ success: false, error: 'Alert not found' });
+    res.status(404).json({ success: false, error: `Alert with ID '${id}' not found` });
   } catch (error) {
     next(error);
   }
@@ -641,13 +794,16 @@ router.get('/alerts/:id', async (req, res, next) => {
 /**
  * @route   PATCH /api/alerts/:id/status
  * @desc    Update alert resolution status (ACTIVE, ACKNOWLEDGED, RESOLVED)
- *          (Persists to MongoDB if online and synchronizes In-Memory store)
- * @access  Public
+ *          (Enforces tenancy and role-based assignment authorization)
+ * @access  Private (Owner, Staff)
  */
-router.patch('/alerts/:id/status', async (req, res, next) => {
+router.patch('/alerts/:id/status', requireAuth, requireRole(['owner', 'staff']), async (req, res, next) => {
   try {
     const { id } = req.params;
     const { status } = req.body;
+    const orgId = req.user.organizationId;
+    const userRole = req.user.role;
+    const userId = req.user.id || req.user._id;
 
     if (!status) {
       return res.status(400).json({
@@ -666,16 +822,69 @@ router.patch('/alerts/:id/status', async (req, res, next) => {
       });
     }
 
+    // 1. First locate alert to verify organization boundaries and assignment rights
+    let targetAlert = null;
+
+    if (isDbConnected()) {
+      try {
+        const idQuery = mongoose.isValidObjectId(id)
+          ? { _id: id }
+          : { $or: [{ id: id }, { 'eventData.id': id }] };
+        const query = { ...idQuery };
+        if (orgId) query.organizationId = orgId;
+        targetAlert = await Alert.findOne(query).lean();
+      } catch (findErr) {
+        console.warn('[AlertStatus API] Find check error:', findErr.message);
+      }
+    }
+
+    if (!targetAlert) {
+      targetAlert = inMemoryAlerts.find(a =>
+        (a.id === id || a._id === id || a._id?.toString() === id || String(a.id) === String(id) || String(a._id) === String(id)) &&
+        (!orgId || !a.organizationId || String(a.organizationId) === String(orgId))
+      );
+    }
+
+    if (!targetAlert) {
+      return res.status(404).json({
+        success: false,
+        error: `Alert with ID '${id}' not found`
+      });
+    }
+
+    // 2. Authorization Enforcement:
+    // MSME Staff can only acknowledge/resolve alerts assigned to them
+    if (userRole === 'staff') {
+      const assignedId = targetAlert.assignedTo ? String(targetAlert.assignedTo) : null;
+      if (!assignedId || (assignedId !== String(userId) && assignedId !== String(req.user.id))) {
+        return res.status(403).json({
+          success: false,
+          status: 'error',
+          code: 'FORBIDDEN',
+          message: 'Access denied: Staff can only update status of alerts assigned to them.'
+        });
+      }
+    }
+
     let updatedAlert = null;
 
-    // 1. Update in MongoDB if connected
-    if (isDbConnected() && mongoose.isValidObjectId(id)) {
+    // 3. Atomically update in MongoDB if connected
+    if (isDbConnected()) {
       try {
-        const dbUpdated = await Alert.findByIdAndUpdate(
-          id,
+        const updateQuery = {
+          _id: targetAlert._id,
+          organizationId: orgId
+        };
+        if (userRole === 'staff') {
+          updateQuery.assignedTo = targetAlert.assignedTo;
+        }
+
+        const dbUpdated = await Alert.findOneAndUpdate(
+          updateQuery,
           { status: formattedStatus },
           { new: true, runValidators: true }
         ).lean();
+
         if (dbUpdated) {
           updatedAlert = formatAlertResponse(dbUpdated);
         }
@@ -684,8 +893,11 @@ router.patch('/alerts/:id/status', async (req, res, next) => {
       }
     }
 
-    // 2. Update in In-Memory store
-    const memIndex = inMemoryAlerts.findIndex(a => a.id === id || a._id === id || a._id?.toString() === id);
+    // 4. Update in In-Memory store
+    const memIndex = inMemoryAlerts.findIndex(a =>
+      (a.id === id || a._id === id || a._id?.toString() === id || String(a.id) === String(id) || String(a._id) === String(id)) &&
+      (!orgId || !a.organizationId || String(a.organizationId) === String(orgId))
+    );
     if (memIndex !== -1) {
       inMemoryAlerts[memIndex].status = formattedStatus;
       inMemoryAlerts[memIndex].isResolved = (formattedStatus === 'RESOLVED');
@@ -697,14 +909,14 @@ router.patch('/alerts/:id/status', async (req, res, next) => {
     if (!updatedAlert) {
       return res.status(404).json({
         success: false,
-        error: 'Alert not found'
+        error: `Alert with ID '${id}' not found`
       });
     }
 
-    // 3. Broadcast status change via Socket.io
+    // 5. Broadcast status change via Socket.io strictly to organization room
     const io = req.app.get('io');
-    if (io) {
-      io.emit('alert:updated', updatedAlert);
+    if (io && orgId) {
+      io.to(`org_${orgId}`).emit('alert:updated', updatedAlert);
     }
 
     res.status(200).json({
@@ -718,17 +930,122 @@ router.patch('/alerts/:id/status', async (req, res, next) => {
 });
 
 /**
+ * @route   PATCH /api/alerts/:id/assign
+ * @desc    Assign an alert to a staff member (strictly within same organization)
+ * @access  Private (Owner only)
+ */
+router.patch('/alerts/:id/assign', requireAuth, requireRole(['owner']), async (req, res, next) => {
+  try {
+    const { id } = req.params;
+    const { assignedTo } = req.body;
+    const orgId = req.user.organizationId;
+
+    let targetStaffId = null;
+
+    if (assignedTo) {
+      const { findUserById } = await import('../services/userService.js');
+      const staffUser = await findUserById(assignedTo);
+      if (!staffUser) {
+        return res.status(404).json({
+          success: false,
+          status: 'error',
+          code: 'USER_NOT_FOUND',
+          message: `Staff user with ID '${assignedTo}' not found`
+        });
+      }
+
+      if (String(staffUser.organizationId) !== String(orgId)) {
+        return res.status(400).json({
+          success: false,
+          status: 'error',
+          code: 'FORBIDDEN',
+          message: 'Cannot assign alert to user outside your organization'
+        });
+      }
+
+      targetStaffId = staffUser.id || staffUser._id;
+    }
+
+    let updatedAlert = null;
+
+    if (isDbConnected()) {
+      try {
+        const idQuery = mongoose.isValidObjectId(id)
+          ? { _id: id }
+          : { $or: [{ id: id }, { 'eventData.id': id }] };
+        const query = { ...idQuery };
+        if (orgId) query.organizationId = orgId;
+
+        const dbUpdated = await Alert.findOneAndUpdate(
+          query,
+          { assignedTo: targetStaffId },
+          { new: true, runValidators: true }
+        ).lean();
+
+        if (dbUpdated) {
+          updatedAlert = formatAlertResponse(dbUpdated);
+        }
+      } catch (dbErr) {
+        console.warn('[AssignAlert API] MongoDB update error:', dbErr.message);
+      }
+    }
+
+    const memIndex = inMemoryAlerts.findIndex(a =>
+      (a.id === id || a._id === id || a._id?.toString() === id || String(a.id) === String(id) || String(a._id) === String(id)) &&
+      (!orgId || !a.organizationId || String(a.organizationId) === String(orgId))
+    );
+
+    if (memIndex !== -1) {
+      inMemoryAlerts[memIndex].assignedTo = targetStaffId ? String(targetStaffId) : null;
+      if (!updatedAlert) {
+        updatedAlert = formatAlertResponse(inMemoryAlerts[memIndex]);
+      }
+    }
+
+    if (!updatedAlert) {
+      return res.status(404).json({
+        success: false,
+        error: `Alert with ID '${id}' not found in your organization`
+      });
+    }
+
+    const io = req.app.get('io');
+    if (io && orgId) {
+      io.to(`org_${orgId}`).emit('alert:updated', updatedAlert);
+    }
+
+    res.status(200).json({
+      success: true,
+      message: targetStaffId ? 'Alert assigned successfully' : 'Alert unassigned successfully',
+      data: updatedAlert
+    });
+  } catch (error) {
+    next(error);
+  }
+});
+
+/**
  * @route   POST /api/alerts
  * @desc    Direct alert creation endpoint
- * @access  Public
+ * @access  Private (Owner only)
  */
-router.post('/alerts', async (req, res, next) => {
+router.post('/alerts', requireAuth, requireRole(['owner']), async (req, res, next) => {
   try {
+    const orgId = req.user.organizationId;
+    const userId = req.user.id || req.user._id;
+
+    const alertPayload = {
+      ...req.body,
+      organizationId: orgId,
+      createdBy: userId,
+      assignedTo: req.body.assignedTo || null
+    };
+
     let savedAlert = null;
 
     if (isDbConnected()) {
       try {
-        const alert = new Alert(req.body);
+        const alert = new Alert(alertPayload);
         const pers = await alert.save();
         savedAlert = formatAlertResponse(pers);
       } catch (err) {
@@ -738,9 +1055,9 @@ router.post('/alerts', async (req, res, next) => {
 
     if (!savedAlert) {
       const generated = {
-        ...req.body,
-        id: req.body.id || `ALT-${Math.floor(1000 + Math.random() * 9000)}`,
-        status: req.body.status || 'ACTIVE',
+        ...alertPayload,
+        id: alertPayload.id || `ALT-${Math.floor(1000 + Math.random() * 9000)}`,
+        status: alertPayload.status || 'ACTIVE',
         timestamp: new Date().toISOString()
       };
       savedAlert = formatAlertResponse(generated);
@@ -749,8 +1066,8 @@ router.post('/alerts', async (req, res, next) => {
     inMemoryAlerts.unshift(savedAlert);
 
     const io = req.app.get('io');
-    if (io) {
-      io.emit('alert:new', savedAlert);
+    if (io && orgId) {
+      io.to(`org_${orgId}`).emit('alert:new', savedAlert);
     }
 
     res.status(201).json({

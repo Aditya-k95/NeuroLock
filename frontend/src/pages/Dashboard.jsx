@@ -38,7 +38,7 @@ const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || import.meta.env.VITE_A
 
 export default function Dashboard() {
   const { t } = useLanguage();
-  const { user, role, setUser } = useUser();
+  const { user, role, setUser, fetchWithAuth } = useUser();
   const [activeTab, setActiveTab] = useState('dashboard');
   const [isSimulatorOpen, setIsSimulatorOpen] = useState(false);
   const [isWhatsAppModalOpen, setIsWhatsAppModalOpen] = useState(false);
@@ -56,7 +56,7 @@ export default function Dashboard() {
 
   // Search Query State for live incident search
   const [searchQuery, setSearchQuery] = useState('');
-  
+
   // Persistent target phone number
   const [whatsAppNumber, setWhatsAppNumber] = useState(() => {
     return localStorage.getItem('neurolock_whatsapp_number') || '+91 98765 43210';
@@ -181,22 +181,65 @@ export default function Dashboard() {
   useEffect(() => {
     let isMounted = true;
 
-    // 1. Fetch live alerts from backend
+    // 1. Fetch live alerts from backend and merge cleanly with any real-time Socket.io alerts
     const fetchBackendAlerts = async () => {
       try {
-        const res = await fetch(`${API_BASE_URL}/alerts`);
+        const fetchFn = fetchWithAuth || fetch;
+        const res = await fetchFn(`${API_BASE_URL}/alerts`);
         if (res.ok) {
           const json = await res.json();
-          if (isMounted && json.success && Array.isArray(json.data) && json.data.length > 0) {
+          if (isMounted && json.success && Array.isArray(json.data)) {
             json.data.forEach(a => {
               if (a.id) seenAlertIdsRef.current.add(String(a.id));
               if (a._id) seenAlertIdsRef.current.add(String(a._id));
             });
-            setAlerts(json.data);
-            const activeAlerts = json.data.filter(a => !a.isResolved && a.status !== 'RESOLVED');
-            setAnomaliesFlagged(activeAlerts.length);
-            const hasCritical = activeAlerts.some(a => a.severity === 'CRITICAL' || a.riskLevel === 'CRITICAL');
-            setThreatLevel(hasCritical ? 'CRITICAL' : activeAlerts.length > 0 ? 'HIGH' : 'LOW');
+
+            setAlerts(prev => {
+              const backendMap = new Map();
+              json.data.forEach(a => {
+                if (a.id) backendMap.set(String(a.id), a);
+                if (a._id) backendMap.set(String(a._id), a);
+              });
+
+              const merged = [];
+              const handledKeys = new Set();
+
+              // Preserve any real-time Socket.IO alerts that arrived while the fetch was in-flight,
+              // and update any existing alerts with their latest verified backend state.
+              for (const a of prev) {
+                const key = String(a.id || a._id || '');
+                if (key && handledKeys.has(key)) continue;
+
+                const backendCopy = (a.id && backendMap.get(String(a.id))) || (a._id && backendMap.get(String(a._id)));
+                if (backendCopy) {
+                  merged.push({ ...a, ...backendCopy, isResolved: backendCopy.status === 'RESOLVED' });
+                  if (backendCopy.id) handledKeys.add(String(backendCopy.id));
+                  if (backendCopy._id) handledKeys.add(String(backendCopy._id));
+                } else {
+                  merged.push(a);
+                }
+                if (key) handledKeys.add(key);
+                if (a.id) handledKeys.add(String(a.id));
+                if (a._id) handledKeys.add(String(a._id));
+              }
+
+              // Append any backend alerts not yet present in client state
+              for (const a of json.data) {
+                const key = String(a.id || a._id || '');
+                if (key && !handledKeys.has(key)) {
+                  merged.push(a);
+                  handledKeys.add(key);
+                  if (a.id) handledKeys.add(String(a.id));
+                  if (a._id) handledKeys.add(String(a._id));
+                }
+              }
+
+              const activeAlerts = merged.filter(a => !a.isResolved && a.status !== 'RESOLVED');
+              setAnomaliesFlagged(activeAlerts.length);
+              const hasCritical = activeAlerts.some(a => (!a.isResolved && a.status !== 'RESOLVED') && (a.severity === 'CRITICAL' || a.riskLevel === 'CRITICAL'));
+              setThreatLevel(hasCritical ? 'CRITICAL' : activeAlerts.length > 0 ? 'HIGH' : 'LOW');
+              return merged;
+            });
           }
         }
       } catch (err) {
@@ -243,23 +286,30 @@ export default function Dashboard() {
         };
 
         const handleUpdatedAlert = (updated) => {
-          if (!isMounted) return;
-          setAlerts(prev =>
-            prev.map(item =>
-              (item.id === updated.id || item._id === updated._id || item.id === updated._id)
+          if (!isMounted || !updated) return;
+          setAlerts(prev => {
+            const nextAlerts = prev.map(item =>
+              (String(item.id) === String(updated.id) || String(item._id) === String(updated._id) || String(item.id) === String(updated._id) || String(item._id) === String(updated.id))
                 ? { ...item, ...updated, isResolved: updated.status === 'RESOLVED' }
                 : item
-            )
-          );
+            );
+            const activeAlerts = nextAlerts.filter(a => !a.isResolved && a.status !== 'RESOLVED');
+            setAnomaliesFlagged(activeAlerts.length);
+            const hasCritical = activeAlerts.some(a => (!a.isResolved && a.status !== 'RESOLVED') && (a.severity === 'CRITICAL' || a.riskLevel === 'CRITICAL'));
+            setThreatLevel(hasCritical ? 'CRITICAL' : activeAlerts.length > 0 ? 'HIGH' : 'LOW');
+            return nextAlerts;
+          });
         };
 
         socket.on('alert:new', handleNewAlert);
         socket.on('alert:updated', handleUpdatedAlert);
+        socket.on('reconnect', fetchBackendAlerts);
 
         return () => {
           isMounted = false;
           socket.off('alert:new', handleNewAlert);
           socket.off('alert:updated', handleUpdatedAlert);
+          socket.off('reconnect', fetchBackendAlerts);
         };
       }
     } catch (sockErr) {
@@ -315,7 +365,8 @@ export default function Dashboard() {
     setSpikeTriggerCount(prev => prev + 1);
 
     try {
-      const response = await fetch(`${API_BASE_URL}/telemetry`, {
+      const fetchFn = fetchWithAuth || fetch;
+      const response = await fetchFn(`${API_BASE_URL}/telemetry`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -377,6 +428,13 @@ export default function Dashboard() {
           false,
           'THREAT'
         );
+      } else {
+        showToast(
+          'Telemetry Evaluated',
+          data.message || 'Telemetry is within normal operational baseline. No threat alert generated.',
+          false,
+          'INFO'
+        );
       }
     } catch (err) {
       console.warn('[Dashboard] Telemetry POST fallback:', err.message);
@@ -410,60 +468,106 @@ export default function Dashboard() {
     }
   };
 
-  // Handle resolving an alert (updates backend and local state)
-  const handleResolveAlert = async (alertId, actionType = 'LOCK_ACCOUNT') => {
-    // 1. Optimistically update local state
-    setAlerts(prev =>
-      prev.map(item =>
-        (item.id === alertId || item._id === alertId)
-          ? { ...item, isResolved: true, status: 'RESOLVED' }
-          : item
-      )
-    );
-    setAnomaliesFlagged(prev => Math.max(0, prev - 1));
-    showToast(
-      'Account Remediated',
-      `Applied mitigation policy (${actionType}) and isolated compromised credentials.`,
-      false
-    );
-
-    // 2. Persist to backend
+  // Handle resolving an alert (confirms with backend before reporting success)
+  const handleResolveAlert = async (alertId) => {
     try {
-      await fetch(`${API_BASE_URL}/alerts/${alertId}/status`, {
+      const fetchFn = fetchWithAuth || fetch;
+      const res = await fetchFn(`${API_BASE_URL}/alerts/${alertId}/status`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ status: 'RESOLVED' })
       });
+
+      const data = await res.json().catch(() => ({}));
+
+      if (!res.ok || !data.success) {
+        showToast(
+          res.status === 403 ? 'Action Denied' : 'Resolution Failed',
+          data.message || data.error || 'Backend could not update alert status. Please retry.',
+          false,
+          'ERROR'
+        );
+        return;
+      }
+
+      const confirmedAlert = data.data;
+
+      setAlerts(prev => {
+        const nextAlerts = prev.map(item =>
+          (String(item.id) === String(alertId) || String(item._id) === String(alertId) || String(item.id) === String(confirmedAlert?.id) || String(item._id) === String(confirmedAlert?._id))
+            ? { ...item, ...confirmedAlert, isResolved: true, status: 'RESOLVED' }
+            : item
+        );
+        const activeAlerts = nextAlerts.filter(a => !a.isResolved && a.status !== 'RESOLVED');
+        setAnomaliesFlagged(activeAlerts.length);
+        const hasCritical = activeAlerts.some(a => (!a.isResolved && a.status !== 'RESOLVED') && (a.severity === 'CRITICAL' || a.riskLevel === 'CRITICAL'));
+        setThreatLevel(hasCritical ? 'CRITICAL' : activeAlerts.length > 0 ? 'HIGH' : 'LOW');
+        return nextAlerts;
+      });
+
+      showToast(
+        'Alert Marked as Resolved',
+        `Incident ${alertId} status confirmed as RESOLVED.`,
+        false,
+        'INFO'
+      );
     } catch (err) {
       console.warn('[Dashboard] Could not sync resolve status with backend:', err.message);
+      showToast(
+        'Resolution Error',
+        `Network error: unable to update alert ${alertId}.`,
+        false,
+        'ERROR'
+      );
     }
   };
 
-  // Handle acknowledging an alert (updates backend and local state)
+  // Handle acknowledging an alert (confirms with backend before reporting success)
   const handleAcknowledgeAlert = async (alertId) => {
-    // 1. Optimistically update local state
-    setAlerts(prev =>
-      prev.map(item =>
-        (item.id === alertId || item._id === alertId)
-          ? { ...item, status: 'ACKNOWLEDGED' }
-          : item
-      )
-    );
-    showToast(
-      'Incident Acknowledged',
-      `Incident ${alertId} reviewed by operator. Under observation.`,
-      false
-    );
-
-    // 2. Persist to backend
     try {
-      await fetch(`${API_BASE_URL}/alerts/${alertId}/status`, {
+      const fetchFn = fetchWithAuth || fetch;
+      const res = await fetchFn(`${API_BASE_URL}/alerts/${alertId}/status`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ status: 'ACKNOWLEDGED' })
       });
+
+      const data = await res.json().catch(() => ({}));
+
+      if (!res.ok || !data.success) {
+        showToast(
+          res.status === 403 ? 'Action Denied' : 'Acknowledgment Failed',
+          data.message || data.error || 'Backend could not acknowledge alert. Please retry.',
+          false,
+          'ERROR'
+        );
+        return;
+      }
+
+      const confirmedAlert = data.data;
+
+      setAlerts(prev =>
+        prev.map(item =>
+          (String(item.id) === String(alertId) || String(item._id) === String(alertId) || String(item.id) === String(confirmedAlert?.id) || String(item._id) === String(confirmedAlert?._id))
+            ? { ...item, ...confirmedAlert, status: 'ACKNOWLEDGED' }
+            : item
+        )
+      );
+
+      showToast(
+        'Alert Acknowledged',
+        `Incident ${alertId} status confirmed as ACKNOWLEDGED. Under operator observation.`,
+        false,
+        'INFO'
+      );
     } catch (err) {
       console.warn('[Dashboard] Could not sync acknowledge status with backend:', err.message);
+      showToast(
+        'Acknowledgment Error',
+        `Network error: unable to acknowledge alert ${alertId}.`,
+        false,
+        'ERROR'
+      );
     }
   };
 
@@ -499,7 +603,7 @@ export default function Dashboard() {
 
   return (
     <div className="min-h-screen bg-[#0d0a14] text-slate-100 flex flex-row selection:bg-purple-600 selection:text-white relative font-sans">
-      
+
       {/* 1. Slim Icon-Only Sidebar on the far left (~72px wide) */}
       <Sidebar
         activeTab={activeTab}
@@ -513,7 +617,7 @@ export default function Dashboard() {
 
       {/* 2. Main Body Container with Top Header */}
       <div className="flex-1 flex flex-col min-w-0">
-        
+
         {/* Top Navigation Bar */}
         <Navbar
           onOpenSimulator={() => setIsSimulatorOpen(true)}
@@ -538,7 +642,7 @@ export default function Dashboard() {
 
         {/* Main Viewport Content: View Switcher */}
         <main className="flex-1 p-4 sm:p-6 lg:p-8 space-y-6 max-w-[1600px] w-full mx-auto">
-          
+
           {/* Top Hero Banner */}
           <div className="relative overflow-hidden rounded-3xl bg-gradient-to-r from-[#171228] via-[#1a152e] to-[#140f24] border border-purple-500/20 p-6 sm:p-7 shadow-saas-card">
             <div className="relative z-10 flex flex-col lg:flex-row items-start lg:items-center justify-between gap-5">
@@ -596,11 +700,10 @@ export default function Dashboard() {
           <div className="flex items-center gap-2 border-b border-[#231d38]/60 pb-3">
             <button
               onClick={() => setActiveTab('dashboard')}
-              className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold transition-all ${
-                activeTab === 'dashboard'
+              className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold transition-all ${activeTab === 'dashboard'
                   ? 'bg-purple-600 text-white shadow-[0_0_15px_rgba(139,92,246,0.4)]'
                   : 'text-slate-400 hover:text-white bg-[#151220]'
-              }`}
+                }`}
             >
               <Activity className="w-4 h-4" />
               <span>Full Radar Overview</span>
@@ -608,11 +711,10 @@ export default function Dashboard() {
 
             <button
               onClick={() => setActiveTab('alerts')}
-              className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold transition-all ${
-                activeTab === 'alerts'
+              className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold transition-all ${activeTab === 'alerts'
                   ? 'bg-purple-600 text-white shadow-[0_0_15px_rgba(139,92,246,0.4)]'
                   : 'text-slate-400 hover:text-white bg-[#151220]'
-              }`}
+                }`}
             >
               <ShieldAlert className="w-4 h-4" />
               <span>Threat Alerts ({filteredAlerts.filter(a => !a.isResolved && a.status !== 'RESOLVED').length})</span>
@@ -620,11 +722,10 @@ export default function Dashboard() {
 
             <button
               onClick={() => setActiveTab('traffic')}
-              className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold transition-all ${
-                activeTab === 'traffic'
+              className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold transition-all ${activeTab === 'traffic'
                   ? 'bg-purple-600 text-white shadow-[0_0_15px_rgba(139,92,246,0.4)]'
                   : 'text-slate-400 hover:text-white bg-[#151220]'
-              }`}
+                }`}
             >
               <TrendingUp className="w-4 h-4" />
               <span>Telemetry & Traffic</span>
@@ -643,7 +744,7 @@ export default function Dashboard() {
           {/* 2. Main Content Split: Controlled by Active Sidebar / Tab */}
           {activeTab === 'dashboard' && (
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start animate-fadeIn">
-              
+
               {/* Wider Left Column (8 cols): Traffic Trend & Real-time Chart & Health Card */}
               <div className="lg:col-span-7 xl:col-span-8 space-y-6">
                 <TrafficTrendChart />
@@ -697,6 +798,8 @@ export default function Dashboard() {
                   alerts={filteredAlerts}
                   onResolveAlert={handleResolveAlert}
                   onAcknowledgeAlert={handleAcknowledgeAlert}
+                  currentUser={user}
+                  currentRole={role}
                 />
 
                 {/* Standout HERO CARD in Bottom-Right */}
@@ -784,7 +887,7 @@ export default function Dashboard() {
                     </button>
                   </RoleGuard>
                 </div>
-                
+
                 <LiveAlertFeed
                   alerts={filteredAlerts}
                   onResolveAlert={handleResolveAlert}
@@ -799,7 +902,7 @@ export default function Dashboard() {
             <div className="space-y-6 animate-fadeIn">
               <TrafficTrendChart />
               <TrafficChart anomalyEventCount={spikeTriggerCount} />
-              
+
               <div className="saas-card p-6">
                 <div className="flex items-center justify-between mb-4">
                   <div className="flex items-center gap-2">

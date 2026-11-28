@@ -77,17 +77,17 @@ export const getRecommendedAction = (severity, triggeredRules = []) => {
 
   if (severity === 'CRITICAL') {
     if (triggeredRules.includes('BRUTE_FORCE_ATTACK')) {
-      return 'Lock account immediately, invalidate all active session tokens, and enforce password reset with step-up MFA.';
+      return 'Recommended: Lock account, invalidate active session tokens, and enforce password reset with step-up MFA.';
     }
     if (triggeredRules.includes('ABNORMAL_DATA_TRANSFER')) {
-      return 'Terminate active connection immediately, quarantine the client IP at firewall, and initiate data exfiltration audit.';
+      return 'Recommended: Terminate connection, quarantine client IP at perimeter firewall, and initiate data exfiltration audit.';
     }
     return DEFAULT_RISK_CONFIG.recommendedActions.CRITICAL;
   }
 
   if (severity === 'HIGH') {
     if (triggeredRules.includes('UNRECOGNIZED_DEVICE') || triggeredRules.includes('UNRECOGNIZED_IP')) {
-      return 'Trigger biometric re-authentication, challenge active session, and prompt user for device verification.';
+      return 'Recommended: Trigger step-up re-authentication, challenge active session, and prompt user for device verification.';
     }
     return DEFAULT_RISK_CONFIG.recommendedActions.HIGH;
   }
@@ -113,6 +113,9 @@ export const calculateRisk = (
     anomalyScore = 0,
     triggeredRules = [],
     anomalyFactors = [],
+    criticalSignatures = [],
+    hasCriticalSignature = false,
+    ruleDetails = {},
     event = {}
   } = {},
   customConfig = {}
@@ -127,24 +130,33 @@ export const calculateRisk = (
   let fusedScore = (boundedRuleScore * weights.ruleScore) + (boundedAnomalyScore * weights.anomalyScore);
 
   // 2. Correlation Bonus: Both engines independently detect substantial risk
+  // Synopsis specification: Both engine scores must be strictly greater than 50
   if (
-    boundedRuleScore >= correlation.bothEnginesElevatedThreshold &&
-    boundedAnomalyScore >= correlation.bothEnginesElevatedThreshold
+    boundedRuleScore > correlation.bothEnginesElevatedThreshold &&
+    boundedAnomalyScore > correlation.bothEnginesElevatedThreshold
   ) {
     fusedScore += correlation.bothEnginesBonus;
   }
 
   // 3. High-Impact Attack Signature Floor Override
-  // Guarantee CRITICAL tier for confirmed high-impact attack signatures
-  const hasBruteForce = triggeredRules.includes('BRUTE_FORCE_ATTACK');
-  const hasMultipleIndicators = triggeredRules.includes('MULTIPLE_SUSPICIOUS_INDICATORS');
-  const hasMassExfiltration = triggeredRules.includes('ABNORMAL_DATA_TRANSFER');
+  // Synopsis rule: If a qualifying critical signature is confirmed, the final risk score must be at least 80.
+  const isCriticalBruteForce = criticalSignatures.includes('CRITICAL_BRUTE_FORCE') ||
+    (ruleDetails?.BRUTE_FORCE_ATTACK?.isCritical === true);
+  const isCriticalExfil = criticalSignatures.includes('CRITICAL_DATA_EXFILTRATION') ||
+    (ruleDetails?.ABNORMAL_DATA_TRANSFER?.severityTier === 'CRITICAL');
+  const isCriticalFileAccess = criticalSignatures.includes('CRITICAL_MASS_FILE_ACCESS') ||
+    (ruleDetails?.MASS_FILE_ACCESS?.severityTier === 'CRITICAL');
 
-  if (hasBruteForce && (boundedRuleScore >= 80 || boundedAnomalyScore >= 80)) {
-    fusedScore = Math.max(fusedScore, correlation.criticalRuleOverrideScore);
-  }
+  const qualifyingCriticalConfirmed = Boolean(
+    hasCriticalSignature ||
+    isCriticalBruteForce ||
+    isCriticalExfil ||
+    isCriticalFileAccess ||
+    (triggeredRules.includes('BRUTE_FORCE_ATTACK') && (boundedRuleScore >= 80 || boundedAnomalyScore >= 80)) ||
+    (triggeredRules.includes('ABNORMAL_DATA_TRANSFER') && boundedRuleScore > 50 && boundedAnomalyScore > 50)
+  );
 
-  if (hasMassExfiltration && boundedRuleScore >= 50 && boundedAnomalyScore >= 50) {
+  if (qualifyingCriticalConfirmed) {
     fusedScore = Math.max(fusedScore, correlation.criticalRuleOverrideScore);
   }
 
@@ -194,7 +206,9 @@ export const calculateRisk = (
     riskScore: finalRiskScore,
     severity,
     reasons: combinedReasons,
-    recommendedAction
+    recommendedAction,
+    criticalSignatureConfirmed: qualifyingCriticalConfirmed,
+    criticalSignatures
   };
 };
 

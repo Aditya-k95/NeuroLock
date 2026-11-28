@@ -1,0 +1,278 @@
+﻿diff --git a/backend/src/config/db.js b/backend/src/config/db.js
+index 6fa083b..c847c2a 100644
+--- a/backend/src/config/db.js
++++ b/backend/src/config/db.js
+@@ -8,6 +8,27 @@ import mongoose from 'mongoose';
+ export const connectDB = async () => {
+   const mongoUri = process.env.MONGODB_URI || 'mongodb://localhost:27017/neurolock';
+ 
++  // Attach connection lifecycle event handlers once
++  if (!mongoose.connection._hasNeuroLockListeners) {
++    mongoose.connection._hasNeuroLockListeners = true;
++
++    mongoose.connection.on('connected', () => {
++      console.log(`[MongoDB] Database connection active: ${mongoose.connection.host}`);
++    });
++
++    mongoose.connection.on('disconnected', () => {
++      console.warn('[MongoDB] Database disconnected. In-Memory fallback active (ephemeral mode).');
++    });
++
++    mongoose.connection.on('reconnected', () => {
++      console.log('[MongoDB] Database reconnected. Persistent storage active.');
++    });
++
++    mongoose.connection.on('error', (err) => {
++      console.warn(`[MongoDB] Connection error notice: ${err.message}`);
++    });
++  }
++
+   try {
+     const conn = await mongoose.connect(mongoUri, {
+       serverSelectionTimeoutMS: 3000 // Fast timeout so server startup is not blocked if DB is offline
+@@ -15,8 +36,8 @@ export const connectDB = async () => {
+     console.log(`[MongoDB] Connected successfully: ${conn.connection.host}`);
+     return conn;
+   } catch (error) {
+-    console.warn(`[MongoDB] Warning: Database connection failed (${error.message}).`);
+-    console.warn('[MongoDB] Running in standalone development mode without persistent database storage.');
++    console.warn(`[MongoDB] Notice: Database connection unavailable (${error.message}).`);
++    console.warn('[MongoDB] Running in standalone in-memory fallback mode (data resets on restart).');
+     return null;
+   }
+ };
+diff --git a/backend/src/routes/api.js b/backend/src/routes/api.js
+index dc794a8..95f8804 100644
+--- a/backend/src/routes/api.js
++++ b/backend/src/routes/api.js
+@@ -155,19 +155,28 @@ const isDbConnected = () => mongoose.connection.readyState === 1;
+ router.get('/health', (req, res) => {
+   const dbState = mongoose.connection.readyState;
+   const dbStatusMap = {
+-    0: 'disconnected (in-memory mode active)',
++    0: 'disconnected',
+     1: 'connected',
+     2: 'connecting',
+     3: 'disconnecting'
+   };
+ 
++  const isConnected = isDbConnected();
++
+   res.status(200).json({
+     status: 'ok',
+     service: 'NeuroLock Backend',
+     timestamp: new Date().toISOString(),
+-    database: dbStatusMap[dbState] || 'unknown',
+-    storageMode: isDbConnected() ? 'MongoDB' : 'In-Memory Fallback',
+-    activeAlertsCount: inMemoryAlerts.length
++    database: {
++      status: dbStatusMap[dbState] || 'unknown',
++      readyState: dbState,
++      connected: isConnected
++    },
++    storageMode: isConnected ? 'MongoDB' : 'In-Memory Fallback',
++    persistence: isConnected
++      ? 'Persistent (MongoDB active)'
++      : 'Ephemeral (In-Memory fallback; non-persistent across server restarts)',
++    alertsInStore: inMemoryAlerts.length
+   });
+ });
+ 
+@@ -184,11 +193,11 @@ router.post('/telemetry', async (req, res, next) => {
+ 
+     // Normalization & context extraction
+     const eventType = rawPayload.eventType || rawPayload.anomaly || 'LOGIN_TELEMETRY';
+-    const targetUser = rawPayload.targetUser || rawPayload.userEmail || rawPayload.username || 'target@corp.in';
+-    const ipAddress = rawPayload.ipAddress || rawPayload.sourceIp || '194.26.29.112';
++    const targetUser = rawPayload.targetUser || rawPayload.userEmail || rawPayload.username || 'user@corp.in';
++    const ipAddress = rawPayload.ipAddress || rawPayload.sourceIp || '127.0.0.1';
+     const attempts = Number(rawPayload.attempts || rawPayload.failedAttempts || 0);
+     const timeDeltaSeconds = Number(rawPayload.timeDeltaSeconds || rawPayload.timeWindowSeconds || 60);
+-    const deviceId = rawPayload.deviceId || rawPayload.userAgent || 'unverified-client';
++    const deviceId = rawPayload.deviceId || rawPayload.userAgent || 'client-device';
+ 
+     // Enrich payload for detection engine depending on attack type
+     const enrichedEvent = {
+@@ -236,7 +245,35 @@ router.post('/telemetry', async (req, res, next) => {
+     const detectionResult = runDetectionPipeline(enrichedEvent);
+     const { event, ruleResult, anomalyResult, riskResult } = detectionResult;
+ 
+-    // Step 2: Synthesize zero-jargon plain-English explanation
++    // Priority 1: Evaluate whether telemetry warrants generating an active threat alert
++    const isThreat = Boolean(
++      ruleResult.suspicious ||
++      riskResult.riskScore >= 30 ||
++      riskResult.severity !== 'LOW' ||
++      (Array.isArray(ruleResult.triggeredRules) && ruleResult.triggeredRules.length > 0)
++    );
++
++    // If event is ordinary/nominal, return evaluation without generating an unjustified threat alert
++    if (!isThreat) {
++      return res.status(200).json({
++        success: true,
++        threatDetected: false,
++        message: 'Telemetry evaluated: event within normal operational parameters. No threat alert generated.',
++        alert: null,
++        detection: {
++          suspicious: false,
++          threatDetected: false,
++          riskScore: riskResult.riskScore,
++          severity: riskResult.severity,
++          ruleScore: ruleResult.ruleScore,
++          anomalyScore: anomalyResult.anomalyScore,
++          triggeredRules: ruleResult.triggeredRules || [],
++          recommendedAction: riskResult.recommendedAction || 'Continue monitoring. Telemetry indicates expected operational baseline.'
++        }
++      });
++    }
++
++    // Step 2: Synthesize zero-jargon plain-English explanation for confirmed threat
+     let explanation = '';
+     let alertTitle = '';
+ 
+@@ -333,10 +370,12 @@ router.post('/telemetry', async (req, res, next) => {
+ 
+     res.status(201).json({
+       success: true,
+-      message: 'Telemetry processed and evaluated successfully',
++      threatDetected: true,
++      message: 'Telemetry processed and threat alert generated',
+       alert: savedAlert,
+       detection: {
+-        suspicious: ruleResult.suspicious || riskResult.riskScore >= 30,
++        suspicious: true,
++        threatDetected: true,
+         riskScore: riskResult.riskScore,
+         severity: riskResult.severity,
+         ruleScore: ruleResult.ruleScore,
+@@ -374,24 +413,24 @@ router.get('/alerts', async (req, res, next) => {
+     const skip = (pageNum - 1) * limitNum;
+     const sortOrder = order === 'asc' ? 1 : -1;
+ 
+-    // Database Branch
++    // Database Branch (Persistent)
+     if (isDbConnected()) {
+-      const filter = {};
+-      if (status) filter.status = String(status).toUpperCase();
+-      if (severity) filter.severity = String(severity).toUpperCase();
+-      if (alertType) filter.alertType = String(alertType).toUpperCase();
+-      if (username) filter.username = { $regex: username, $options: 'i' };
+-
+-      const [alerts, total] = await Promise.all([
+-        Alert.find(filter)
+-          .sort({ [sortBy]: sortOrder })
+-          .skip(skip)
+-          .limit(limitNum)
+-          .lean(),
+-        Alert.countDocuments(filter)
+-      ]);
+-
+-      if (alerts.length > 0) {
++      try {
++        const filter = {};
++        if (status) filter.status = String(status).toUpperCase();
++        if (severity) filter.severity = String(severity).toUpperCase();
++        if (alertType) filter.alertType = String(alertType).toUpperCase();
++        if (username) filter.username = { $regex: username, $options: 'i' };
++
++        const [alerts, total] = await Promise.all([
++          Alert.find(filter)
++            .sort({ [sortBy]: sortOrder })
++            .skip(skip)
++            .limit(limitNum)
++            .lean(),
++          Alert.countDocuments(filter)
++        ]);
++
+         const formatted = alerts.map(formatAlertResponse);
+         return res.status(200).json({
+           success: true,
+@@ -402,6 +441,8 @@ router.get('/alerts', async (req, res, next) => {
+           storage: 'mongodb',
+           data: formatted
+         });
++      } catch (dbErr) {
++        console.warn('[Alerts API] MongoDB read error, falling back to in-memory store:', dbErr.message);
+       }
+     }
+ 
+@@ -620,19 +661,32 @@ router.get('/alerts/:id', async (req, res, next) => {
+   try {
+     const { id } = req.params;
+ 
+-    if (isDbConnected() && mongoose.isValidObjectId(id)) {
+-      const alert = await Alert.findById(id).lean();
+-      if (alert) {
+-        return res.status(200).json({ success: true, data: formatAlertResponse(alert) });
++    if (isDbConnected()) {
++      try {
++        const dbQuery = mongoose.isValidObjectId(id)
++          ? { _id: id }
++          : { $or: [{ id: id }, { 'eventData.id': id }] };
++        const alert = await Alert.findOne(dbQuery).lean();
++        if (alert) {
++          return res.status(200).json({ success: true, data: formatAlertResponse(alert) });
++        }
++      } catch (dbErr) {
++        console.warn('[GetAlertById] MongoDB read error, falling back to in-memory:', dbErr.message);
+       }
+     }
+ 
+-    const memoryAlert = inMemoryAlerts.find(a => a.id === id || a._id === id || a._id?.toString() === id);
++    const memoryAlert = inMemoryAlerts.find(a =>
++      a.id === id ||
++      a._id === id ||
++      a._id?.toString() === id ||
++      String(a.id) === String(id) ||
++      String(a._id) === String(id)
++    );
+     if (memoryAlert) {
+       return res.status(200).json({ success: true, data: formatAlertResponse(memoryAlert) });
+     }
+ 
+-    res.status(404).json({ success: false, error: 'Alert not found' });
++    res.status(404).json({ success: false, error: `Alert with ID '${id}' not found` });
+   } catch (error) {
+     next(error);
+   }
+@@ -669,10 +723,13 @@ router.patch('/alerts/:id/status', async (req, res, next) => {
+     let updatedAlert = null;
+ 
+     // 1. Update in MongoDB if connected
+-    if (isDbConnected() && mongoose.isValidObjectId(id)) {
++    if (isDbConnected()) {
+       try {
+-        const dbUpdated = await Alert.findByIdAndUpdate(
+-          id,
++        const dbQuery = mongoose.isValidObjectId(id)
++          ? { _id: id }
++          : { $or: [{ id: id }, { 'eventData.id': id }] };
++        const dbUpdated = await Alert.findOneAndUpdate(
++          dbQuery,
+           { status: formattedStatus },
+           { new: true, runValidators: true }
+         ).lean();
+@@ -685,7 +742,13 @@ router.patch('/alerts/:id/status', async (req, res, next) => {
+     }
+ 
+     // 2. Update in In-Memory store
+-    const memIndex = inMemoryAlerts.findIndex(a => a.id === id || a._id === id || a._id?.toString() === id);
++    const memIndex = inMemoryAlerts.findIndex(a =>
++      a.id === id ||
++      a._id === id ||
++      a._id?.toString() === id ||
++      String(a.id) === String(id) ||
++      String(a._id) === String(id)
++    );
+     if (memIndex !== -1) {
+       inMemoryAlerts[memIndex].status = formattedStatus;
+       inMemoryAlerts[memIndex].isResolved = (formattedStatus === 'RESOLVED');
+@@ -697,7 +760,7 @@ router.patch('/alerts/:id/status', async (req, res, next) => {
+     if (!updatedAlert) {
+       return res.status(404).json({
+         success: false,
+-        error: 'Alert not found'
++        error: `Alert with ID '${id}' not found`
+       });
+     }
+ 

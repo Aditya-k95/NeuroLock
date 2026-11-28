@@ -76,9 +76,13 @@ const userBaselineSchema = new mongoose.Schema(
     username: {
       type: String,
       required: [true, 'Username is required for baseline profile'],
-      unique: true,
       trim: true,
       lowercase: true
+    },
+    organizationId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'Organization',
+      required: [true, 'Organization ID is required']
     },
     userId: {
       type: mongoose.Schema.Types.ObjectId,
@@ -181,6 +185,8 @@ const userBaselineSchema = new mongoose.Schema(
 );
 
 // Indexes for fast lookup during event ingestion and detection
+userBaselineSchema.index({ username: 1, organizationId: 1 }, { unique: true });
+userBaselineSchema.index({ organizationId: 1 });
 userBaselineSchema.index({ 'ipProfiles.ip': 1 });
 userBaselineSchema.index({ ipSubnets: 1 });
 userBaselineSchema.index({ 'deviceProfiles.deviceId': 1 });

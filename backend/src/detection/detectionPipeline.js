@@ -121,11 +121,22 @@ export const normalizeSecurityEvent = (rawEvent = {}) => {
     ...rawEvent.userBaseline
   };
 
+  const hour =
+    typeof rawEvent.hour === 'number'
+      ? rawEvent.hour
+      : typeof rawEvent.loginHour === 'number'
+      ? rawEvent.loginHour
+      : typeof rawEvent.eventData?.hour === 'number'
+      ? rawEvent.eventData.hour
+      : new Date(timestamp).getUTCHours();
+
   return {
     eventId,
     username,
     eventType: rawEvent.eventType || 'SECURITY_TELEMETRY',
     timestamp,
+    hour,
+    loginHour: hour,
     ipAddress,
     destinationIp: rawEvent.destinationIp || '',
     deviceId,
@@ -140,6 +151,8 @@ export const normalizeSecurityEvent = (rawEvent = {}) => {
     hasSensitiveFileAccess: Boolean(rawEvent.hasSensitiveFileAccess ?? rawEvent.eventData?.hasSensitiveFileAccess ?? false),
     requestRate,
     unusualProcessActivity,
+    targetedAccountsCount: Number(rawEvent.targetedAccountsCount ?? rawEvent.eventData?.targetedAccountsCount ?? (Array.isArray(rawEvent.targetedUsernames) ? rawEvent.targetedUsernames.length : 0)),
+    targetedUsernames: Array.isArray(rawEvent.targetedUsernames) ? rawEvent.targetedUsernames : (Array.isArray(rawEvent.eventData?.targetedUsernames) ? rawEvent.eventData.targetedUsernames : []),
     isSuccess: Boolean(rawEvent.isSuccess ?? (failedAttempts === 0)),
     userBaseline,
     eventData: {
@@ -179,6 +192,9 @@ export const runDetectionPipeline = (rawEvent = {}, customConfig = {}) => {
       anomalyScore: anomalyResult.anomalyScore,
       triggeredRules: ruleResult.triggeredRules,
       anomalyFactors: anomalyResult.factors,
+      criticalSignatures: ruleResult.criticalSignatures || [],
+      hasCriticalSignature: ruleResult.hasCriticalSignature,
+      ruleDetails: ruleResult.ruleDetails || {},
       event: normalizedEvent
     },
     customConfig?.riskConfig
