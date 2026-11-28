@@ -18,7 +18,13 @@ import {
 } from 'lucide-react';
 import { useLanguage } from '../context/LanguageContext';
 
-export default function LiveAlertFeed({ alerts = [], onResolveAlert, onAcknowledgeAlert }) {
+export default function LiveAlertFeed({
+  alerts = [],
+  onResolveAlert,
+  onAcknowledgeAlert,
+  currentUser = null,
+  currentRole = 'owner'
+}) {
   const { t } = useLanguage();
   const [filter, setFilter] = useState('ALL');
   const [expandedId, setExpandedId] = useState(null);
@@ -149,6 +155,10 @@ export default function LiveAlertFeed({ alerts = [], onResolveAlert, onAcknowled
             const isExpanded = expandedId === alert.id;
             const isResolvedState = Boolean(alert.isResolved || alert.status === 'RESOLVED');
             const isAcknowledgedState = alert.status === 'ACKNOWLEDGED';
+            const isStaff = currentRole === 'staff';
+            const currentUserId = currentUser?.id || currentUser?._id;
+            const isAssignedToMe = Boolean(alert.assignedTo && currentUserId && (String(alert.assignedTo) === String(currentUserId)));
+            const canStaffAct = !isStaff || isAssignedToMe;
 
             return (
               <div
@@ -184,6 +194,21 @@ export default function LiveAlertFeed({ alerts = [], onResolveAlert, onAcknowled
                         {alert.title && (
                           <span className="text-[11px] font-semibold text-purple-300">
                             • {alert.title}
+                          </span>
+                        )}
+                        {alert.assignedTo && (
+                          <span className={`inline-flex items-center gap-1 text-[10px] px-2 py-0.5 rounded-full border ${
+                            isAssignedToMe
+                              ? 'bg-cyan-500/15 text-cyan-300 border-cyan-500/30'
+                              : 'bg-slate-700/40 text-slate-300 border-slate-600/40'
+                          }`}>
+                            <User className="w-3 h-3" />
+                            <span>{isAssignedToMe ? 'Assigned to You' : 'Assigned'}</span>
+                          </span>
+                        )}
+                        {isStaff && !alert.assignedTo && (
+                          <span className="inline-flex items-center gap-1 text-[10px] px-2 py-0.5 rounded-full bg-amber-500/10 text-amber-300/80 border border-amber-500/20">
+                            Unassigned
                           </span>
                         )}
                         {alert.dispatchedToWhatsApp && (
@@ -232,9 +257,12 @@ export default function LiveAlertFeed({ alerts = [], onResolveAlert, onAcknowled
                       <>
                         {!isAcknowledgedState && onAcknowledgeAlert && (
                           <button
-                            onClick={() => onAcknowledgeAlert(alert.id || alert._id)}
-                            className="flex items-center gap-1 text-xs font-semibold px-2.5 py-1 rounded-xl bg-[#1c182d] hover:bg-blue-600/30 text-blue-300 border border-blue-500/30 transition-all active:scale-95"
-                            title="Acknowledge alert"
+                            onClick={() => canStaffAct && onAcknowledgeAlert(alert.id || alert._id)}
+                            disabled={!canStaffAct}
+                            className={`flex items-center gap-1 text-xs font-semibold px-2.5 py-1 rounded-xl bg-[#1c182d] border border-blue-500/30 transition-all ${
+                              canStaffAct ? 'hover:bg-blue-600/30 text-blue-300 active:scale-95' : 'opacity-40 cursor-not-allowed text-slate-500'
+                            }`}
+                            title={canStaffAct ? 'Acknowledge alert' : 'Staff can only update alerts assigned to them'}
                           >
                             <Eye className="w-3 h-3 text-blue-400" />
                             <span>Acknowledge</span>
@@ -242,16 +270,22 @@ export default function LiveAlertFeed({ alerts = [], onResolveAlert, onAcknowled
                         )}
 
                         <button
-                          onClick={() => onResolveAlert(alert.id || alert._id, 'LOCK_ACCOUNT')}
-                          className="flex items-center gap-1.5 text-xs font-bold px-3.5 py-1 rounded-xl bg-purple-600 hover:bg-purple-500 text-white shadow-[0_0_12px_rgba(139,92,246,0.35)] transition-all active:scale-95"
+                          onClick={() => canStaffAct && onResolveAlert(alert.id || alert._id)}
+                          disabled={!canStaffAct}
+                          className={`flex items-center gap-1.5 text-xs font-bold px-3.5 py-1 rounded-xl transition-all ${
+                            canStaffAct
+                              ? 'bg-purple-600 hover:bg-purple-500 text-white shadow-[0_0_12px_rgba(139,92,246,0.35)] active:scale-95'
+                              : 'bg-slate-800 text-slate-500 opacity-40 cursor-not-allowed'
+                          }`}
+                          title={canStaffAct ? 'Mark alert as resolved' : 'Staff can only update alerts assigned to them'}
                         >
-                          <Lock className="w-3.5 h-3.5 text-yellow-300" />
-                          <span>{t('takeRemediation', 'Lock Account')}</span>
+                          <CheckCircle2 className="w-3.5 h-3.5 text-purple-200" />
+                          <span>Resolve Alert</span>
                         </button>
                       </>
                     ) : (
                       <span className="flex items-center gap-1 text-xs text-emerald-400 font-medium">
-                        <CheckCircle2 className="w-3.5 h-3.5" /> {t('actionCompleted', 'Remediated')}
+                        <CheckCircle2 className="w-3.5 h-3.5" /> Resolved
                       </span>
                     )}
                   </div>

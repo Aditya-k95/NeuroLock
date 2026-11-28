@@ -88,16 +88,28 @@ export const checkBruteForce = (event = {}, config = DEFAULT_BRUTE_FORCE_CONFIG)
  * @returns {{triggered: boolean, ruleId: string, score: number, reason?: string}}
  */
 export const checkPasswordSpray = (event = {}, config = DEFAULT_BRUTE_FORCE_CONFIG) => {
-  const targetedAccounts = Array.isArray(event.targetedUsernames || event.eventData?.targetedUsernames)
-    ? (event.targetedUsernames || event.eventData?.targetedUsernames).length
-    : (event.targetedAccountsCount || event.eventData?.targetedAccountsCount || 0);
+  let targetedAccounts = 0;
+  if (Array.isArray(event.targetedUsernames) && event.targetedUsernames.length > 0) {
+    targetedAccounts = event.targetedUsernames.length;
+  } else if (Array.isArray(event.eventData?.targetedUsernames) && event.eventData.targetedUsernames.length > 0) {
+    targetedAccounts = event.eventData.targetedUsernames.length;
+  } else {
+    targetedAccounts = Math.max(
+      0,
+      Number(event.targetedAccountsCount ?? event.eventData?.targetedAccountsCount ?? 0)
+    );
+  }
 
   if (targetedAccounts >= config.sprayThresholdAccounts) {
     return {
       triggered: true,
       ruleId: 'PASSWORD_SPRAY_ATTACK',
       score: 55,
-      reason: `Distributed password spray pattern detected: IP targeted ${targetedAccounts} distinct accounts concurrently.`
+      reason: `Distributed password spray pattern detected: IP targeted ${targetedAccounts} distinct accounts concurrently.`,
+      details: {
+        targetedAccounts,
+        isSpray: true
+      }
     };
   }
 

@@ -164,6 +164,8 @@ export const evaluateRules = (event = {}, customConfig = {}) => {
 
   const triggeredRules = [];
   const reasons = [];
+  const ruleDetails = {};
+  const criticalSignatures = [];
   let baseScoreSum = 0;
 
   // 1. Evaluate modular heuristic rules across telemetry dimensions
@@ -186,6 +188,21 @@ export const evaluateRules = (event = {}, customConfig = {}) => {
         triggeredRules.push(result.ruleId);
         reasons.push(result.reason);
         baseScoreSum += result.score;
+
+        if (result.details) {
+          ruleDetails[result.ruleId] = result.details;
+
+          // Propagate confirmed high-impact critical attack signatures
+          if (result.ruleId === 'BRUTE_FORCE_ATTACK' && result.details.isCritical) {
+            criticalSignatures.push('CRITICAL_BRUTE_FORCE');
+          }
+          if (result.ruleId === 'ABNORMAL_DATA_TRANSFER' && result.details.severityTier === 'CRITICAL') {
+            criticalSignatures.push('CRITICAL_DATA_EXFILTRATION');
+          }
+          if (result.ruleId === 'MASS_FILE_ACCESS' && result.details.severityTier === 'CRITICAL') {
+            criticalSignatures.push('CRITICAL_MASS_FILE_ACCESS');
+          }
+        }
       }
     }
   }
@@ -218,7 +235,10 @@ export const evaluateRules = (event = {}, customConfig = {}) => {
     suspicious: isSuspicious,
     ruleScore: normalizedScore,
     triggeredRules,
-    reasons
+    reasons,
+    ruleDetails,
+    criticalSignatures,
+    hasCriticalSignature: criticalSignatures.length > 0
   };
 };
 

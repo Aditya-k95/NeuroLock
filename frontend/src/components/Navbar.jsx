@@ -12,8 +12,8 @@ import {
   Smartphone,
   Flame,
   Trash2,
-  UserCheck,
-  Shield
+  Shield,
+  LogOut
 } from 'lucide-react';
 import CyberLogo from './CyberLogo';
 import LanguageSelector from './LanguageSelector';
@@ -33,7 +33,7 @@ export default function Navbar({
   isLive = true
 }) {
   const { t } = useLanguage();
-  const { role, toggleRole, user } = useUser();
+  const { role, user, logout } = useUser();
   const [time, setTime] = useState(
     new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })
   );
@@ -71,8 +71,8 @@ export default function Navbar({
     return str.slice(0, 2).toUpperCase();
   };
 
-  const displayName = user?.name || userName || 'User';
-  const displayRole = (role === 'owner' ? 'Owner / Admin' : 'Staff Analyst') || userRole;
+  const displayName = user?.name || userName || 'Authenticated User';
+  const displayRole = user?.role === 'owner' ? 'Owner / Administrator' : 'Staff Security Analyst';
 
   return (
     <header className="sticky top-0 z-30 bg-[#0d0a14]/90 backdrop-blur-xl border-b border-[#1f1a33]/60 px-4 sm:px-6 lg:px-8 py-3.5 transition-all">
@@ -149,24 +149,9 @@ export default function Navbar({
 
         </div>
 
-        {/* Right Actions: Role Toggle + Language Selector + Notifications + Simulator + User Profile */}
+        {/* Right Actions: Language Selector + Notifications + Simulator + User Profile */}
         <div className="flex items-center gap-2.5 sm:gap-3">
           
-          {/* Role Switcher Pill (Owner / Staff) */}
-          <button
-            id="role-toggle-btn"
-            onClick={toggleRole}
-            title="Click to toggle between Owner (full view + simulator) and Staff (scoped view)"
-            className={`flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-xl border transition-all ${
-              role === 'owner'
-                ? 'bg-purple-500/15 text-purple-300 border-purple-500/40 hover:bg-purple-500/25 shadow-sm'
-                : 'bg-cyan-500/15 text-cyan-300 border-cyan-500/40 hover:bg-cyan-500/25 shadow-sm'
-            }`}
-          >
-            <UserCheck className="w-3.5 h-3.5" />
-            <span className="font-bold uppercase tracking-wider">{role === 'owner' ? '👑 OWNER' : '👤 STAFF'}</span>
-          </button>
-
           {/* Top-Right Language Converter Dropdown */}
           <LanguageSelector />
 
